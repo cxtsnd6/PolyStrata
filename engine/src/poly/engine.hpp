@@ -1331,6 +1331,7 @@ protected:
     uint8_t luid_[8] = {};
     VramBudgetRateLimiter vram_limiter_;
     int64_t vram_last_mid_poll_ms_ = -1;
+    DxgiReclaimTracker dxgi_reclaim_;
     size_t grain_ = 0;           ///< what the card maps VRAM in
     std::vector<Kv> kv_;         ///< the attention caches that grow with the sequence
     int64_t kv_rows_ = 0;        ///< the rows they have VRAM for

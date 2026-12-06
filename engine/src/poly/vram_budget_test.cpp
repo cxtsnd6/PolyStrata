@@ -404,6 +404,72 @@ void test_evaluate_vram_budget_ignore_dxgi_physical_mode() {
     CHECK(d_phys_grow.grow_budget_bytes == 112 * MiB);   // 400 - (256 + 32)
 }
 
+void test_wddm_margin_env_parsing() {
+    CHECK(parse_wddm_vram_floor_bytes(nullptr) == kDefaultWddmVramFloorBytes);
+    CHECK(parse_wddm_vram_floor_bytes("") == kDefaultWddmVramFloorBytes);
+    CHECK(parse_wddm_vram_floor_bytes("512") == 512 * MiB);
+    CHECK(parse_wddm_vram_floor_bytes("1024") == 1 * GiB);
+    CHECK(parse_wddm_vram_floor_bytes("0") == 0);
+    CHECK(parse_wddm_vram_floor_bytes("-128") == 0);
+}
+
+void test_stale_dxgi_reclaim_stops_shrink_spiral() {
+    // Reproduces WDDM HIP sawtooth (e.g. RX 7800 XT #509 / RX 9070 XT): after vmm_unmap frees 192 MiB,
+    // cuda_free increases immediately while DXGI CurrentUsage stays stale at 12042 MiB.
+    VramBudgetConfig cfg{};
+    cfg.wddm_active = true;
+    cfg.reserve_bytes = 1280 * MiB;
+    cfg.wddm_floor_bytes = 1 * GiB;
+    cfg.arena_hysteresis_bytes = 64 * MiB;
+
+    DxgiReclaimTracker tracker;
+
+    VramBudgetSnapshot s0{};
+    s0.dxgi_valid = true;
+    s0.dxgi_budget_bytes = 13183 * MiB;
+    s0.dxgi_usage_bytes = 12042 * MiB;
+    s0.cuda_free_bytes = 1361 * MiB;
+    s0.pending_dxgi_reclaim_bytes = tracker.observe(s0.dxgi_valid, s0.dxgi_usage_bytes);
+    const VramPressureDecision d0 = evaluate_vram_budget(cfg, s0);
+    CHECK(d0.action == VramPressureAction::ShrinkAndFree);
+    CHECK(d0.shrink_target_bytes == 139 * MiB);  // 12042 + 1280 - 13183
+
+    // Engine shrinks one 192 MiB arena piece.
+    tracker.note_reclaim(s0.dxgi_valid, s0.dxgi_usage_bytes, 192 * MiB);
+
+    // Next poll: DXGI stays frozen at 12042 MiB while cuda_free rose to 1553 MiB.
+    // Must Hold (no repeat ShrinkAndFree, and no GrowCache while raw DXGI still shows tight usage).
+    VramBudgetSnapshot s1 = s0;
+    s1.cuda_free_bytes = 1553 * MiB;
+    s1.pending_dxgi_reclaim_bytes = tracker.observe(s1.dxgi_valid, s1.dxgi_usage_bytes);
+    CHECK(s1.pending_dxgi_reclaim_bytes == 192 * MiB);
+    const VramPressureDecision d1 = evaluate_vram_budget(cfg, s1);
+    CHECK(d1.action == VramPressureAction::Hold);
+
+    // Real external pressure drops DXGI budget further: must still ShrinkAndFree immediately.
+    VramBudgetSnapshot s2 = s1;
+    s2.dxgi_budget_bytes = 12900 * MiB;
+    const VramPressureDecision d2 = evaluate_vram_budget(cfg, s2);
+    CHECK(d2.action == VramPressureAction::ShrinkAndFree);
+    CHECK(d2.shrink_target_bytes == 230 * MiB);  // (12042 - 192) + 1280 - 12900
+
+    // Partial DXGI drop retires reflected portion cleanly.
+    CHECK(tracker.observe(true, 11942 * MiB) == 92 * MiB);
+    // Full drop retires remaining credit.
+    CHECK(tracker.observe(true, 11850 * MiB) == 0);
+
+    // Any DXGI increase resets stale credit immediately so new usage is never masked.
+    tracker.note_reclaim(true, 12000 * MiB, 256 * MiB);
+    CHECK(tracker.observe(true, 12010 * MiB) == 0);
+
+    // Subsequent engine growth deducts pending credit.
+    tracker.note_reclaim(true, 12000 * MiB, 256 * MiB);
+    tracker.note_alloc(128 * MiB);
+    CHECK(tracker.pending_bytes() == 128 * MiB);
+    tracker.note_alloc(128 * MiB);
+    CHECK(tracker.pending_bytes() == 0);
+}
+
 }  // namespace
 
 int main() {
@@ -416,6 +482,8 @@ int main() {
     test_small_card_deadband_avoids_false_panic_shrink();
     test_vpool_claim_step_dxgi_vs_physical();
     test_evaluate_vram_budget_ignore_dxgi_physical_mode();
+    test_wddm_margin_env_parsing();
+    test_stale_dxgi_reclaim_stops_shrink_spiral();
     if (failed) {
         std::fprintf(stderr, "poly_vram_budget_test: %d failed\n", failed);
         return 1;
