@@ -147,7 +147,11 @@ void schedules(int heads, int n, bool nonzero) {
     a.H=heads;a.H_k=K;a.n_tokens=n;a.n_seqs=a.rq3=1;
     a.sq1=a.sv1=D;a.sq2=a.sv2=width;a.sb1=1;a.sb2=heads;a.scale=1.f;a.eligible=true;
     int device=0;ck(cudaGetDevice(&device));
+#if defined(STRATA_USE_HIP)
+    for(auto path:{GdnMmaPath::slice32_one_block}) {
+#else
     for(auto path:{GdnMmaPath::whole_head,GdnMmaPath::slice32_one_block,GdnMmaPath::slice32_two_blocks}) {
+#endif
         std::printf("SCHEDULE heads=%d rows=%d state=%d path=%d\n",heads,n,nonzero,int(path));
         if(!gdn_mma_prepare(device,path))throw std::runtime_error("schedule unavailable on an eligible device");
         ds.put(initial);gdn_mma_launch(a,path,nullptr);ck(cudaDeviceSynchronize());

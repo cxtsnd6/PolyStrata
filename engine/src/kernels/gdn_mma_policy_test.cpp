@@ -30,6 +30,14 @@ int main() {
         require(gdn_mma_schedule(63, 32) == GdnMmaPath::whole_head &&
                 gdn_mma_schedule(127, 32) == GdnMmaPath::slice32_two_blocks, "threshold edges");
         require(gdn_mma_schedule(0, 32) == GdnMmaPath::unavailable, "invalid device fallback");
+        for (const char* gcn : {"gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151",
+                                "gfx1200", "gfx1201", "gfx1201:xnack-"})
+            require(gdn_mma_hip_arch(gcn), "RDNA3/RDNA4 HIP WMMA dispatch");
+        for (const char* gcn : {static_cast<const char*>(nullptr), "", "gfx906", "gfx1010", "gfx1030", "gfx12010"})
+            require(!gdn_mma_hip_arch(gcn), "unsupported HIP architecture must fall back");
+        require(gdn_mma_hip_schedule(64, 32) == GdnMmaPath::slice32_one_block, "RDNA4 64-CU 64 KiB LDS schedule");
+        require(gdn_mma_hip_schedule(28, 32) == GdnMmaPath::slice32_one_block, "RDNA3 small-CU 64 KiB LDS schedule");
+        require(gdn_mma_hip_schedule(0, 32) == GdnMmaPath::unavailable, "invalid HIP device fallback");
         std::puts("PASS GDN host dispatch: architecture, shapes, snapshot exclusion and schedule boundaries");
         return 0;
     } catch (const std::exception& error) {

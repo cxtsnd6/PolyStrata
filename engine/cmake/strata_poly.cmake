@@ -82,18 +82,22 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME poly_basinkv_host_test COMMAND poly_basinkv_host_test)
 endif()
 
-# Shared prepared-input GDN recurrence on the tensor cores (gdn_mma_tiles.cuh has the tiles it takes from llama.cpp's
-# mma.cuh). Either engine may link this library; the Poly Qwen35 adapter is the one caller so far. Keep FP32/BF16
-# hi+lo math separate from the MMQ targets' -use_fast_math compilation options.
-if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND STRATA_ENABLE_CUDA)
+# Shared prepared-input GDN recurrence on tensor/matrix cores (gdn_mma_tiles.cuh has the NVIDIA CUDA tiles from
+# llama.cpp's mma.cuh and the AMD Wave32 WMMA tiles for RDNA3/RDNA4). Keep FP32/BF16 hi+lo math separate from the
+# MMQ targets' -use_fast_math compilation options.
+if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND NOT STRATA_HIP_GFX906)
   add_library(strata_gdn_mma STATIC src/kernels/cuda/gdn_mma.cu)
-  target_include_directories(strata_gdn_mma PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_include_directories(strata_gdn_mma PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
+  if(STRATA_ENABLE_HIP)
+    target_compile_definitions(strata_gdn_mma PRIVATE GGML_USE_HIP=1)
+  endif()
   target_link_libraries(strata_gdn_mma PRIVATE ${_strata_gpu_runtime_target})
   if(STRATA_BUILD_TESTS)
     add_executable(poly_gdn_mma_policy_test src/kernels/gdn_mma_policy_test.cpp)
     target_include_directories(poly_gdn_mma_policy_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     add_test(NAME poly_gdn_mma_policy_test COMMAND poly_gdn_mma_policy_test)
     add_executable(gdn_mma_test src/kernels/gdn_mma_test.cu)
+    target_include_directories(gdn_mma_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
     target_link_libraries(gdn_mma_test PRIVATE strata_gdn_mma ${_strata_gpu_runtime_target})
     add_test(NAME gdn_mma_test COMMAND gdn_mma_test)
     set_tests_properties(gdn_mma_test PROPERTIES SKIP_RETURN_CODE 77)
@@ -205,23 +209,28 @@ if(STRATA_BUILD_POLY AND STRATA_NATIVE_EXPERTS AND (STRATA_ENABLE_CUDA OR STRATA
     endif()
   endif()
 
-  if(STRATA_ENABLE_CUDA AND TARGET strata_gdn_mma)
+  if((STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP) AND TARGET strata_gdn_mma)
     target_compile_definitions(strata_poly_mmq PUBLIC STRATA_POLY_GDN_MMA=1)
     target_link_libraries(strata_poly_mmq PUBLIC strata_gdn_mma)
 
     add_executable(poly_gdn_mma_test src/poly/gdn_mma_test.cu src/poly/kernels.cu)
-    target_include_directories(poly_gdn_mma_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_include_directories(poly_gdn_mma_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
     target_link_libraries(poly_gdn_mma_test PRIVATE strata_poly_mmq ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target})
     add_test(NAME poly_gdn_mma_test COMMAND poly_gdn_mma_test)
     set_tests_properties(poly_gdn_mma_test PROPERTIES SKIP_RETURN_CODE 77)
     # Optional model/state check; run by hand with an MTP GGUF and frozen prompt IDs.
+    if(STRATA_ENABLE_HIP)
+      set(_strata_gdn_state_driver "")
+    else()
+      set(_strata_gdn_state_driver CUDA::cuda_driver)
+    endif()
     add_executable(poly_gdn_mma_state_test src/poly/gdn_mma_state_test.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/basinkv.cu src/poly/expert_card.cpp src/poly/glm5next.cpp
                    src/poly/qwen35.cpp src/poly/gemma4.cpp src/poly/deepseek4.cpp src/poly/lfm2moe.cpp
                    src/poly/flint.cpp src/poly/kolibri1.cpp src/poly/laguna.cpp src/poly/qwen4.cpp src/poly/qwen4.cu src/poly/inkling2.cpp src/poly/inkling2_pictures.cpp src/poly/inkling2.cu src/poly/dflash2_poly.cu src/poly/cpu_experts.cpp src/poly/kernels.cu
                    src/poly/kernels_dsv4.cu src/core/conversation_memory.cpp)
     target_include_directories(poly_gdn_mma_state_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include ${_strata_gpu_include_directories})
     target_link_libraries(poly_gdn_mma_state_test PRIVATE strata_poly_mmq strata_kernels strata_spec strata_quant
-                         ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target} CUDA::cuda_driver Threads::Threads)
+                         ${_strata_gpu_blas_target} ${_strata_gpu_runtime_target} ${_strata_gdn_state_driver} Threads::Threads)
   endif()
 
   add_executable(strata-poly src/poly/main.cpp src/poly/engine.cpp src/poly/basinkv.cpp src/poly/basinkv.cu src/poly/expert_card.cpp src/poly/glm5next.cpp src/poly/qwen35.cpp

@@ -36,8 +36,14 @@ void parse(const char* value, bool expected) {
 int main() {
     Restore restore;
     try {
+#if defined(STRATA_USE_HIP)
+        for (const char* value : std::initializer_list<const char*>{nullptr, "", "0", "00", " 0", "0suffix", "false"})
+            parse(value, false);
+        for (const char* value : {"1", "01", "2", "-1"}) parse(value, true);
+#else
         for (const char* value : {"0", "00", " 0", "0suffix", "false"}) parse(value, false);
         for (const char* value : std::initializer_list<const char*>{nullptr, "", "1", "01", "2", "-1"}) parse(value, true);
+#endif
         for (bool initially_on : {false, true}) {
             set(initially_on ? "1" : "0");
             GdnMmaControl control;

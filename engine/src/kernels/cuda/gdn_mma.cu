@@ -8,6 +8,7 @@
 #include "gdn_mma_helpers.cuh"
 
 #include <climits>
+#include <cstring>
 #include <mutex>
 #include <stdexcept>
 
@@ -89,12 +90,16 @@ template <int C, int V> struct alignas(128) shared {
     static __device__ __forceinline__ int lower_index(int r, int c) { return r * C + c; }
 };
 
-#if defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || \
+#if defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && (defined(RDNA3) || defined(RDNA4))) || \
     (!defined(__HIPCC__) && defined(VOLTA_MMA_AVAILABLE))
 using namespace ggml_cuda_mma;
 #ifdef GGML_USE_HIP
 using acc    = tile<16, 16, float, DATA_LAYOUT_J_MAJOR>;
+#ifdef RDNA4
+using a_tile = tile<16, 8, nv_bfloat162, DATA_LAYOUT_I_MAJOR>;
+#else
 using a_tile = tile<16, 8, nv_bfloat162, DATA_LAYOUT_I_MAJOR_MIRRORED>;
+#endif
 using b_tile = a_tile;
 #elif !defined(__HIPCC__) && defined(VOLTA_MMA_AVAILABLE)
 // Volta arm: the pinned helpers only know ldmatrix (sm_75+) and wmma, so this tile layer is local.
@@ -231,7 +236,7 @@ template <int R, int C> __device__ __forceinline__ void store(matrix<R, C> & m, 
 // Keep recurrent state in FP32; pack high/residual BF16 operands inside the block.
 template <int C, int V, int BLOCKS = 1>
 static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_mma_args a) {
-#if defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || \
+#if defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && (defined(RDNA3) || defined(RDNA4))) || \
     (!defined(__HIPCC__) && defined(VOLTA_MMA_AVAILABLE))
     static_assert(ggml_cuda_get_physical_warp_size() == 32, "GDN MMA requires 32-lane warps");
     constexpr int WARPS = 8;
@@ -286,7 +291,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
         read_qk(0, next_q, next_k);
     }
     for (int64_t t0 = 0; t0 < a.n_tokens; t0 += C) {
-        const int valid = min((int64_t) C, a.n_tokens - t0);
+        const int valid = (a.n_tokens - t0) < C ? int(a.n_tokens - t0) : C;
 #pragma unroll
         for (int j = 0; j < C / 8; ++j) {
             const int t = warp + 8 * j, d = 4 * lane;
@@ -476,6 +481,7 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
 struct DeviceInfo {
     int major = 0, minor = 0, multiprocessors = 0;
     size_t shared_bytes = 0;
+    char gcn_arch[64] = {};
     bool valid = false;
 };
 const DeviceInfo& device_info(int device) {
@@ -484,25 +490,44 @@ const DeviceInfo& device_info(int device) {
     std::call_once(once[device], [device] {
         cudaDeviceProp prop{};
         if (cudaGetDeviceProperties(&prop, device) != cudaSuccess) { (void) cudaGetLastError(); return; }
+#if defined(__HIPCC__)
+        info[device].major = prop.major;
+        info[device].minor = prop.minor;
+        info[device].multiprocessors = prop.multiProcessorCount;
+        info[device].shared_bytes = size_t(prop.sharedMemPerBlock);
+        std::strncpy(info[device].gcn_arch, prop.gcnArchName, sizeof(info[device].gcn_arch) - 1);
+        info[device].gcn_arch[sizeof(info[device].gcn_arch) - 1] = '\0';
+        info[device].valid = true;
+#else
         info[device] = {prop.major, prop.minor, prop.multiProcessorCount,
-                        size_t(prop.sharedMemPerBlockOptin), true};
+                        size_t(prop.sharedMemPerBlockOptin), {}, true};
+#endif
     });
     return info[device];
 }
 template<int C, int V, int B = 1> bool prepare_kernel(size_t available) {
     if (sizeof(shared<C, V>) > available) return false;
+#if defined(__HIPCC__)
+    return true;
+#else
     const auto error = cudaFuncSetAttribute(gdn_single<C, V, B>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                              int(sizeof(shared<C, V>)));
     if (error != cudaSuccess) { (void) cudaGetLastError(); return false; }
     return true;
+#endif
 }
 } // namespace
 namespace strata::kernels {
 GdnMmaPath gdn_mma_device_path(int device, int heads) {
     if (device < 0 || device >= GGML_CUDA_MAX_DEVICES) return GdnMmaPath::unavailable;
     const auto& info = device_info(device);
+#if defined(__HIPCC__)
+    return info.valid && gdn_mma_hip_arch(info.gcn_arch)
+        ? gdn_mma_hip_schedule(info.multiprocessors, heads) : GdnMmaPath::unavailable;
+#else
     return info.valid && gdn_mma_arch(info.major, info.minor)
         ? gdn_mma_schedule(info.multiprocessors, heads) : GdnMmaPath::unavailable;
+#endif
 }
 bool gdn_mma_prepare(int device, GdnMmaPath path) {
     if (path == GdnMmaPath::unavailable || gdn_mma_device_path(device, 32) == GdnMmaPath::unavailable) return false;

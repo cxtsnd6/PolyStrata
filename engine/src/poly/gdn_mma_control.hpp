@@ -1,5 +1,6 @@
-// Per-engine GDN tensor-core prefill switch, independent of the CUDA kernel implementation: on where the card
-// and the shape allow it, unless STRATA_GDN_MMA=0.
+// Per-engine GDN tensor-core prefill switch, independent of the kernel implementation: on by default on CUDA
+// where the card and the shape allow it (unless STRATA_GDN_MMA=0), and opt-in on HIP (STRATA_GDN_MMA=1) so the
+// default HIP path stays unchanged until measured faster on target AMD hardware.
 #pragma once
 #include <cstdlib>
 namespace strata::poly {
@@ -8,7 +9,11 @@ public:
     void capture_request() {
         if (captured_) return;
         const char* value = std::getenv("STRATA_GDN_MMA");
+#if defined(STRATA_USE_HIP)
+        requested_ = value != nullptr && *value != '\0' && std::atoi(value) != 0;
+#else
         requested_ = !(value && *value && std::atoi(value) == 0);
+#endif
         captured_ = true;
     }
     // True once when the caller should report its capability decision. The
